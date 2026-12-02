@@ -10,6 +10,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 IMAGE_TAG="${IMAGE_TAG:-localhost/distroless-demo:v3}"
 KUBECONFIG_PATH="${HOME}/.kube/config"
 MANIFEST_PATH="${SCRIPT_DIR}/isolation-gvisor.yaml"
+REGISTRIES_FILE="/etc/rancher/k3s/registries.yaml"
 CONTAINERD_DIR="/var/lib/rancher/k3s/agent/etc/containerd"
 
 REDEPLOY_ONLY=false
@@ -105,7 +106,31 @@ install_gvisor() {
   ok "Installed gVisor ($(runsc --version | head -n1))."
 }
 
-# --- Step 3: Install k3s ------------------------------------------------------
+# --- Step 3: Configure k3s registries (disable TLS verify for pulls) ----------
+configure_k3s_registries() {
+  sudo mkdir -p /etc/rancher/k3s
+
+  if sudo test -f "${REGISTRIES_FILE}" && sudo grep -q 'insecure_skip_verify: true' "${REGISTRIES_FILE}" 2>/dev/null; then
+    ok "k3s registries.yaml already configured with insecure_skip_verify: true."
+    return
+  fi
+
+  log "Writing ${REGISTRIES_FILE} (insecure_skip_verify: true for all registries)..."
+  cat <<'EOF' | sudo tee "${REGISTRIES_FILE}" >/dev/null
+configs:
+  "*":
+    tls:
+      insecure_skip_verify: true
+EOF
+
+  if command -v k3s >/dev/null 2>&1 && systemctl is-active --quiet k3s; then
+    log "Restarting k3s to apply ${REGISTRIES_FILE}..."
+    sudo systemctl restart k3s
+  fi
+  ok "Configured k3s containerd to skip TLS verification on image pulls."
+}
+
+# --- Step 4: Install k3s ------------------------------------------------------
 install_k3s() {
   if command -v k3s >/dev/null 2>&1 && systemctl is-active --quiet k3s; then
     ok "k3s is already installed and active."
@@ -306,6 +331,12 @@ cleanup_all() {
     warn "/usr/local/bin/k3s-uninstall.sh not found; k3s may already be uninstalled."
   fi
 
+  if sudo test -f "${REGISTRIES_FILE}"; then
+    log "Removing ${REGISTRIES_FILE}..."
+    sudo rm -f "${REGISTRIES_FILE}"
+    ok "Removed ${REGISTRIES_FILE}."
+  fi
+
   if [[ -f "${KUBECONFIG_PATH}" ]]; then
     log "Removing ${KUBECONFIG_PATH}..."
     rm -f "${KUBECONFIG_PATH}"
@@ -333,6 +364,7 @@ fi
 if [[ "$REDEPLOY_ONLY" == "false" ]]; then
   install_packages
   install_gvisor
+  configure_k3s_registries
   install_k3s
   configure_k3s_runsc
 fi
