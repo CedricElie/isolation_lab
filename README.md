@@ -1,32 +1,10 @@
-# Kubernetes Workload Isolation Lab: Distroless (RHEL UBI Micro) vs. Kata Containers (MicroVMs)
+# Kubernetes Isolation Lab: Distroless (RHEL UBI Micro) vs Kata Containers
 
-A practical, reproducible Kubernetes lab demonstrating the architectural security boundary between **hardened Distroless containers** (minimal Red Hat UBI 9 Micro userland on a shared Ubuntu host kernel) and **Kata Containers** (hardware-virtualized microVMs with a dedicated guest kernel via Cloud Hypervisor).
+This lab compares running a hardened distroless container (Red Hat UBI 9 Micro on `runc`) against running the exact same image inside a Kata Container microVM (Cloud Hypervisor). The goal is to show where container filesystem hardening stops and where hardware-level kernel isolation takes over.
 
----
+## Quick start with the bootstrap script
 
-## Table of Contents
-1. [Quick Start: One-Command Bootstrap](#1-quick-start-one-command-bootstrap)
-2. [Architecture & Threat Model](#2-architecture--threat-model)
-3. [Lab Prerequisites & VM Setup](#3-lab-prerequisites--vm-setup)
-4. [Manual Cluster Setup: k3s + Kata Containers](#4-manual-cluster-setup-k3s--kata-containers)
-5. [Building the Hardened UBI-Micro Distroless Workload](#5-building-the-hardened-ubi-micro-distroless-workload)
-6. [Deploying Side-by-Side Comparison Pods & Peer Services](#6-deploying-side-by-side-comparison-pods--peer-services)
-7. [Verification & Security Tests](#7-verification--security-tests)
-   - [Test 1: Startup Isolation Report (RHEL Userland vs. Host/Guest Kernel)](#test-1-startup-isolation-report-rhel-userland-vs-hostguest-kernel)
-   - [Test 2: Host Process & Hypervisor Boundary](#test-2-host-process--hypervisor-boundary)
-   - [Test 3: Kernel Ring Buffer & Hardware Visibility](#test-3-kernel-ring-buffer--hardware-visibility)
-   - [Test 4: Privileged Container Blast Radius](#test-4-privileged-container-blast-radius)
-   - [Test 5: Live Network Stack & Latency Benchmark](#test-5-live-network-stack--latency-benchmark)
-   - [Test 6: Host-Level eBPF Syscall Tracing (`bpftrace -e`)](#test-6-host-level-ebpf-syscall-tracing-bpftrace--e)
-   - [Test 7: Resource Overhead Benchmark](#test-7-resource-overhead-benchmark)
-8. [Summary Comparison Matrix](#8-summary-comparison-matrix)
-9. [Cleanup](#9-cleanup)
-
----
-
-## 1. Quick Start: One-Command Bootstrap
-
-To reproduce the entire lab on the fly on a fresh **Ubuntu 24.04 LTS (`amd64`)** VM with KVM/nested virtualization enabled, run [`./bootstrap.sh`](./bootstrap.sh):
+If you have a fresh Ubuntu 24.04 (`amd64`) VM with KVM or nested virtualization enabled, you can set up the whole lab with [`./bootstrap.sh`](./bootstrap.sh):
 
 ```bash
 git clone https://github.com/CedricElie/isolation_lab.git
@@ -34,34 +12,26 @@ cd isolation_lab
 ./bootstrap.sh
 ```
 
-**What `./bootstrap.sh` automates (idempotently):**
-1. Verifies hardware/nested KVM support (`/dev/kvm` + `vmx`/`svm`).
-2. Installs `podman`, `bpftrace`, `curl`, `git`, and `jq`.
-3. Installs single-node `k3s` and configures `~/.kube/config`.
-4. Installs `helm` v3 and deploys **Kata Containers** (`kata-deploy` OCI chart for `k3s`, verifying `kata-clh-runtime-rs`).
-5. Builds `localhost/distroless-demo:v3` (**Red Hat UBI 9 Micro** hardened distroless image) and imports it into `k3s` `containerd`.
-6. Deploys `app-distroless-runc`, `app-distroless-kata`, and their peer Services from `isolation.yaml`, then prints live Pod IPs, host PIDs, and demo commands.
+The script checks for `/dev/kvm`, installs `podman`, `bpftrace`, `k3s`, `helm`, and Kata Containers (`kata-deploy`), builds `localhost/distroless-demo:v3`, imports it into k3s, and deploys both pods along with their peer services. At the end it prints the pod IPs, host PIDs, and the demo commands.
 
-**Useful Bootstrap Flags:**
+Handy flags if you are iterating on the workload or already have k3s installed:
+
 ```bash
-./bootstrap.sh --redeploy-only   # Rebuild v3 image and redeploy pods after code edits
-./bootstrap.sh --skip-deploy     # Install k3s, Kata, podman, and bpftrace only
-./bootstrap.sh --help            # Show all options
+./bootstrap.sh --redeploy-only   # rebuild v3 and redeploy pods after code changes
+./bootstrap.sh --skip-deploy     # install k3s, Kata, podman, and bpftrace only
+./bootstrap.sh --help
 ```
 
-> Prefer to understand or run each step manually? Follow Sections 3–6 below.
+If you prefer running everything by hand, the manual steps are below.
 
----
+## Architecture and threat model
 
-## 2. Architecture & Threat Model
+A lot of people mix up what distroless images and microVMs actually isolate:
 
-A common misconception in container security is that **Distroless images** and **MicroVMs** solve the same problem:
+- Hardened distroless (`runc`) strips out shells (`/bin/sh`, `/usr/bin/bash`), package managers (`dnf`, `rpm`), and OS tools to shrink the container filesystem. Even so, the process still makes syscalls directly against the shared host Linux kernel and uses the host TCP/IP stack over a `veth` pair.
+- Kata Containers (`kata-clh-runtime-rs` or `kata-clh`) runs that same OCI image inside a lightweight KVM microVM managed by Cloud Hypervisor, with its own guest Linux kernel and virtual PCI `virtio_net` interface.
 
-* **Hardened Distroless (`runc`):** Removes shells (`/bin/sh`, `/usr/bin/bash`), package managers (`dnf`, `rpm`), and OS utilities to minimize the *container filesystem*. However, the application still makes syscalls directly against the **shared host Linux kernel** and shares the host's TCP/IP stack via a `veth` pair.
-* **Kata Containers (`kata-clh-runtime-rs` / `kata-clh`):** Wraps the exact same OCI image inside a lightweight KVM-backed microVM (using **Cloud Hypervisor**) with its own dedicated guest Linux kernel and virtual PCI `virtio_net` NIC.
-
-> **Why Red Hat UBI 9 Micro on an Ubuntu 24.04 Host?**
-> Using a hardened **Red Hat Enterprise Linux 9.9 (UBI Micro)** container image on an **Ubuntu 24.04** host eliminates any ambiguity during live demos: `runc` unmistakably displays RHEL 9.9 userland running on an Ubuntu 6.8 host kernel, whereas Kata displays RHEL 9.9 userland running on a dedicated Kata 6.18 guest kernel.
+We deliberately use a hardened Red Hat Enterprise Linux 9.9 (UBI Micro) base image on top of an Ubuntu 24.04 host. That way, when you run the demo live, there is zero confusion between the container userland and the host kernel: `runc` clearly shows RHEL 9.9 userland running on an Ubuntu 6.8 host kernel, while Kata shows RHEL 9.9 userland running on a dedicated Kata 6.18 guest kernel.
 
 ```text
 +-----------------------------------+     +-----------------------------------+
@@ -84,42 +54,35 @@ A common misconception in container security is that **Distroless images** and *
 +-----------------------------------------------------------------------------+
 ```
 
----
+## Prerequisites and VM setup
 
-## 3. Lab Prerequisites & VM Setup
+You need a bare-metal Linux `x86_64` host or a VM with nested virtualization turned on so `/dev/kvm` is available inside the guest.
 
-### Hardware / Hypervisor Requirements
+In VMware Fusion, power off the VM, go to Settings, Processors and Memory, Advanced options, and enable hypervisor applications in this virtual machine.
 
-* **Host Machine:** Bare-metal Linux `x86_64` or macOS (`x86_64` Intel / Apple Silicon M3+ on macOS 15+) running VMware Fusion / Workstation.
-* **Nested Virtualization:** Must be enabled in your hypervisor so `/dev/kvm` is exposed inside the guest VM.
-  * *VMware Fusion:* Power off VM → **Settings** → **Processors & Memory** → **Advanced options** → Check **Enable hypervisor applications in this virtual machine**.
-* **VM Sizing:**
-  * **OS:** Ubuntu 24.04 LTS Server (`amd64`)
-  * **vCPUs:** 4
-  * **RAM:** 8 GB
-  * **Disk:** 20 GB+
+Recommended VM sizing:
 
-### Verify KVM Support on the Ubuntu Host
+- OS: Ubuntu 24.04 LTS Server (`amd64`)
+- vCPUs: 4
+- RAM: 8 GB
+- Disk: 20 GB or more
+
+Verify KVM support inside the Ubuntu VM before starting:
 
 ```bash
-egrep -c '(vmx|svm)' /proc/cpuinfo   # Must return > 0
-ls -l /dev/kvm                       # Must exist (crw-rw----)
+egrep -c '(vmx|svm)' /proc/cpuinfo   # should be greater than 0
+ls -l /dev/kvm                       # should exist (crw-rw----)
 ```
 
----
+## Manual cluster setup (k3s and Kata Containers)
 
-## 4. Manual Cluster Setup: k3s + Kata Containers
+Avoid `kind` or `minikube` here because running Kubernetes nodes inside Docker introduces double-nested virtualization and cgroup issues. Single-node `k3s` gives you native `containerd` integration out of the box.
 
-> **Tip:** Run `./bootstrap.sh` to execute Sections 4–6 automatically.
-
-> **Note:** Avoid `kind` or `minikube` for Kata labs; running Kubernetes nodes inside Docker containers introduces double-nested virtualization and cgroup/storage conflicts. Single-node `k3s` provides native `containerd` integration.
-
-### 4.1 Install k3s
+### Install k3s
 
 ```bash
 curl -sfL https://get.k3s.io | sh -
 
-# Configure user kubeconfig access
 mkdir -p ~/.kube
 sudo cp /etc/rancher/k3s/k3s.yaml ~/.kube/config
 sudo chown $(id -u):$(id -g) ~/.kube/config
@@ -131,15 +94,13 @@ echo 'export KUBECONFIG=~/.kube/config' >> ~/.bashrc
 kubectl get nodes
 ```
 
-### 4.2 Install Helm & Deploy Kata Containers
+### Install Helm and deploy Kata Containers
 
-Kata Containers is deployed via its official OCI Helm chart, configuring `k8sDistribution=k3s` to automatically wire up k3s's embedded `containerd`:
+Kata ships an official OCI Helm chart that wires directly into k3s's embedded `containerd` when `k8sDistribution=k3s` is set:
 
 ```bash
-# Install Helm v3
 curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
 
-# Deploy Kata Containers DaemonSet & RuntimeClasses
 helm install kata-deploy \
   oci://ghcr.io/kata-containers/kata-deploy-charts/kata-deploy \
   --namespace kube-system \
@@ -148,50 +109,36 @@ helm install kata-deploy \
   --wait --timeout 10m
 ```
 
-### 4.3 Verify Registered RuntimeClasses
+Check that the Kata RuntimeClasses are registered:
 
 ```bash
 kubectl get runtimeclass
 ```
 
-Expected output includes `kata`, `kata-clh`, `kata-clh-runtime-rs` (Rust shim + Cloud Hypervisor), and `kata-qemu`.
+You should see `kata`, `kata-clh`, `kata-clh-runtime-rs` (the Rust shim with Cloud Hypervisor), and `kata-qemu`.
 
----
+## Building the hardened UBI Micro workload
 
-## 5. Building the Hardened UBI-Micro Distroless Workload
+The test app and Dockerfile live in `./distroless-demo/`:
 
-This repository includes the full Go demo binary and multi-stage Dockerfile under `./distroless-demo/`:
+- `distroless-demo/Dockerfile` builds a static `CGO_ENABLED=0` Go binary, copies it into `registry.access.redhat.com/ubi9/ubi-micro:latest`, removes `/bin/sh` and `/usr/bin/bash` so there is no shell, and sets `USER 65532:65532`.
+- `distroless-demo/main.go` prints a startup isolation report (container OS, kernel version, `/proc/cmdline`, kernel uptime, visible CPUs and RAM, DMI product name, loaded kernel modules, network driver, and missing shell/package manager checks). It also serves HTTP on `:8080` (`/` for the report, `/healthz`, `/net-bench` for latency testing), runs a loopback UDP echo listener on `:8081`, and loops every 3 seconds running file reads, `/tmp` vs `/data` writes, loopback HTTP/UDP, CoreDNS lookups, Kubernetes API TLS handshakes, cross-pod peer HTTP calls, `AF_PACKET` raw socket probes, `mmap`/`mprotect`, and raw `bpf()` and `io_uring_setup()` syscalls.
 
-* **`distroless-demo/Dockerfile`:** Compiles a static `CGO_ENABLED=0` Go binary, places it into `registry.access.redhat.com/ubi9/ubi-micro:latest`, strips `/bin/sh` and `/usr/bin/bash` for a true distroless-style minimal RHEL userland, and runs as non-root `USER 65532:65532`.
-* **`distroless-demo/main.go`:**
-  * Prints a structured **Startup Isolation Report** (Container OS, kernel version, `/proc/cmdline`, kernel uptime, CPUs/RAM, DMI hardware, loaded kernel modules, network driver `veth` vs. `virtio_net`, and distroless binary check).
-  * Exposes HTTP endpoints on `:8080` (`/` report, `/healthz`, `/net-bench` micro-benchmark) and a loopback UDP echo server on `:8081`.
-  * Runs a periodic multi-category syscall & networking showcase every 3 seconds (`DEMO_INTERVAL`): file/procfs reads, `/tmp` vs. `/data` (`emptyDir`) writes, loopback HTTP/UDP, CoreDNS lookup, Kubernetes API TLS handshake, cross-pod peer HTTP, `AF_PACKET` raw socket probe, `mmap`/`mprotect`, and direct raw `bpf()` / `io_uring_setup()` syscalls without a shell.
-
-### 5.1 Install Podman & `bpftrace`
+Install Podman and `bpftrace`, then build and import the image into k3s:
 
 ```bash
 sudo apt-get update && sudo apt-get install -y podman bpftrace
-```
 
-### 5.2 Build and Import Image (`v3`) into k3s `containerd`
-
-```bash
 cd ~/isolation_lab/distroless-demo
 podman build -t localhost/distroless-demo:v3 .
 podman save localhost/distroless-demo:v3 | sudo k3s ctr images import -
 
-# Verify image availability in k3s
 sudo k3s ctr images ls | grep distroless-demo
 ```
 
----
+## Deploying the comparison pods and services
 
-## 6. Deploying Side-by-Side Comparison Pods & Peer Services
-
-Deploy `./isolation.yaml`, which creates:
-* `app-distroless-runc` (default `runc` runtime) and `app-distroless-kata` (`runtimeClassName: kata-clh-runtime-rs`) running the identical `localhost/distroless-demo:v3` image with an `emptyDir` mounted at `/data`.
-* `svc-distroless-runc` and `svc-distroless-kata` ClusterIP Services so each pod continuously probes its peer via `PEER_URL`.
+`./isolation.yaml` deploys `app-distroless-runc` on the default `runc` runtime and `app-distroless-kata` on `kata-clh-runtime-rs`. Both use `localhost/distroless-demo:v3`, mount an `emptyDir` at `/data`, and talk to each other over two ClusterIP services (`svc-distroless-runc` and `svc-distroless-kata`).
 
 ```bash
 cd ~/isolation_lab
@@ -200,13 +147,11 @@ kubectl wait --for=condition=Ready pod/app-distroless-runc pod/app-distroless-ka
 kubectl get pods,svc -o wide
 ```
 
----
+## Verification and security tests
 
-## 7. Verification & Security Tests
+### Startup isolation report (RHEL userland vs host and guest kernels)
 
-### Test 1: Startup Isolation Report (RHEL Userland vs. Host/Guest Kernel)
-
-Compare the startup report printed by both pods:
+Check the host kernel and compare the startup logs of both pods:
 
 ```bash
 uname -r
@@ -214,57 +159,46 @@ kubectl logs app-distroless-runc
 kubectl logs app-distroless-kata
 ```
 
-**Observed Differences:**
+What you should see:
 
-| Signal Reported Inside Pod | `app-distroless-runc` | `app-distroless-kata` |
+| Signal reported inside pod | `app-distroless-runc` | `app-distroless-kata` |
 | --- | --- | --- |
-| **Container OS (`/etc/os-release`)** | `Red Hat Enterprise Linux 9.9 (Plow)` | `Red Hat Enterprise Linux 9.9 (Plow)` |
-| **Kernel (`/proc/version`)** | `6.8.0-151-generic` *(Ubuntu host kernel)* | `6.18.62` *(Dedicated Kata guest kernel)* |
-| **Boot `/proc/cmdline`** | Host GRUB + LVM root (`/dev/mapper/ubuntu--vg-...`) | MicroVM virtual root (`root=/dev/vda1 ... erofs`) |
-| **Kernel Uptime** | Host node uptime (hours/days) | Fresh microVM uptime (seconds) |
-| **Visible CPUs / RAM** | Full host node (4 vCPUs, 8 GB RAM) | MicroVM allocation only |
-| **DMI Product Name** | `VMware Virtual Platform` *(host hardware leak)* | Virtualized / hidden |
-| **Loaded Kernel Modules (`/proc/modules`)** | ~149 host modules exposed | `0` (minimal monolithic guest kernel) |
-| **NIC Driver (`eth0`)** | `veth (host-shared netns)` | `virtio_net (virtual PCI NIC)` |
-| **Shells & Pkg Managers** | All `NOT FOUND` (`uid=65532`) | All `NOT FOUND` (`uid=65532`) |
+| Container OS (`/etc/os-release`) | `Red Hat Enterprise Linux 9.9 (Plow)` | `Red Hat Enterprise Linux 9.9 (Plow)` |
+| Kernel (`/proc/version`) | `6.8.0-151-generic` (Ubuntu host kernel) | `6.18.62` (Kata guest kernel) |
+| Boot `/proc/cmdline` | Host GRUB and LVM root (`/dev/mapper/ubuntu--vg-...`) | MicroVM virtual root (`root=/dev/vda1 ... erofs`) |
+| Kernel uptime | Host node uptime (hours or days) | Fresh microVM uptime (seconds) |
+| Visible CPUs and RAM | Full host node (4 vCPUs, 8 GB RAM) | MicroVM allocation only |
+| DMI product name | `VMware Virtual Platform` (host hardware leak) | Virtualized or hidden |
+| Loaded kernel modules (`/proc/modules`) | ~149 host modules exposed | `0` (minimal monolithic guest kernel) |
+| NIC driver (`eth0`) | `veth (host-shared netns)` | `virtio_net (virtual PCI NIC)` |
+| Shells and package managers | All `NOT FOUND` (`uid=65532`) | All `NOT FOUND` (`uid=65532`) |
 
----
+### Host process and hypervisor boundary
 
-### Test 2: Host Process & Hypervisor Boundary
-
-Inspect the process table and threads on the Ubuntu host VM:
+Inspect the host process table and threads:
 
 ```bash
 ps -ef | grep -E 'demo-app|cloud-hypervisor|virtiofsd' | grep -v grep
 ps -L -o pid,tid,comm,args -p $(pgrep -x demo-app | head -n1),$(pgrep -x cloud-hyperviso | head -n1),$(pgrep -x virtiofsd | tail -n1)
 ```
 
-**Observed Results:**
+`app-distroless-runc` shows up directly on the host as `/demo-app` under UID `65532`. The Kata pod's `/demo-app` process is completely hidden from the host; you only see `cloud-hypervisor` (with threads like `vcpu0`, `_fs2`, `_disk0_q0`, `_net1_qp0`, `_vsock3`) and `virtiofsd` (`vring_worker`) serving shared mounts.
 
-* `app-distroless-runc` appears directly in the host process table under UID `65532` (`/demo-app`), scheduled directly by the host kernel.
-* `app-distroless-kata`'s `/demo-app` process is completely hidden from the host; the host only sees `cloud-hypervisor` (with threads `vcpu0`, `_fs2`, `_disk0_q0`, `_net1_qp0`, `_vsock3`) and `virtiofsd` (`vring_worker`) for shared volumes.
+### Kernel ring buffer and hardware visibility
 
----
-
-### Test 3: Kernel Ring Buffer & Hardware Visibility
-
-Attach ephemeral debug containers (`busybox`) to inspect `/proc/cmdline`, `dmesg`, and `/dev`:
+Attach ephemeral `busybox` debug containers to inspect `/proc/cmdline`, `dmesg`, and `/dev`:
 
 ```bash
-# Inspect runc pod
 kubectl debug app-distroless-runc --image=docker.io/library/busybox:1.36 --attach=true -- \
   sh -c "cat /proc/cmdline; echo '---'; dmesg 2>&1 | head -n 2"
 
-# Inspect Kata pod
 kubectl debug app-distroless-kata --image=docker.io/library/busybox:1.36 --attach=true -- \
   sh -c "dmesg | head -n 5; echo '---'; ls /dev | head -n 15"
 ```
 
----
+### Privileged container blast radius
 
-### Test 4: Privileged Container Blast Radius
-
-Test what happens if a manifest is misconfigured with `privileged: true` (or if an attacker achieves `CAP_SYS_ADMIN` via a runtime/kernel exploit):
+Test what happens when a pod is accidentally deployed with `privileged: true` (or an attacker gains `CAP_SYS_ADMIN`):
 
 ```bash
 cat << 'EOF' | kubectl apply -f -
@@ -296,21 +230,15 @@ EOF
 
 kubectl wait --for=condition=Ready pod/priv-test-runc pod/priv-test-kata --timeout=60s
 
-# Compare visible block devices inside both privileged pods
 kubectl exec priv-test-runc -- fdisk -l
 kubectl exec priv-test-kata -- fdisk -l
 ```
 
-**Observed Results:**
+In `priv-test-runc`, `fdisk -l` exposes the host disk (`/dev/sda`) and root LVM volume (`/dev/dm-0`), making full node takeover trivial. In `priv-test-kata`, `fdisk -l` comes back empty because host disks are never exposed to the microVM's virtual bus.
 
-* **`priv-test-runc`:** Exposes the host VM's physical disk (`/dev/sda`, 20 GB) and LVM root volume (`/dev/dm-0`, 10 GB), allowing full host filesystem mount and node takeover.
-* **`priv-test-kata`:** Returns empty output; host disks are invisible to the microVM's virtual bus, containing even `privileged: true` root inside an ephemeral sandbox.
+### Live network stack and latency benchmark
 
----
-
-### Test 5: Live Network Stack & Latency Benchmark
-
-Hit each pod's built-in `:8080/net-bench` endpoint directly to compare loopback and cross-pod Service HTTP latency (`veth` vs. `virtio_net`):
+Hit each pod's `/net-bench` endpoint directly to compare loopback and cross-pod Service HTTP latency between `veth` and `virtio_net`:
 
 ```bash
 RUNC_IP=$(kubectl get pod app-distroless-runc -o jsonpath='{.status.podIP}')
@@ -320,11 +248,9 @@ curl -s http://$RUNC_IP:8080/net-bench
 curl -s http://$KATA_IP:8080/net-bench
 ```
 
----
+### Host-level eBPF syscall tracing
 
-### Test 6: Host-Level eBPF Syscall Tracing (`bpftrace -e`)
-
-Watch a non-root, shell-less distroless container hit the **shared host kernel's** `bpf()` (`321`), `io_uring_setup()` (`425`), and `AF_PACKET` raw socket syscalls directly — while the identical Kata pod produces **zero** host kernel hits:
+Watch the non-root, shell-less distroless pod hit the shared host kernel's `bpf()` (`321`), `io_uring_setup()` (`425`), and `AF_PACKET` raw socket syscalls directly, while the exact same Kata pod produces zero hits on the host:
 
 ```bash
 RUNC_PID=$(pgrep -x demo-app | head -n1)
@@ -339,47 +265,36 @@ tracepoint:syscalls:sys_enter_socket /(pid == $RUNC_PID || pid == $CLH_PID) && a
 }"
 ```
 
-See [**ebpf_testing.md**](./ebpf_testing.md) for the complete 6-case `bpftrace -e` test suite covering TGID thread mapping, file I/O & `virtiofsd` boundaries, TCP/UDP/DNS socket tracing, memory syscalls (`mmap`/`mprotect`), and `kvm:kvm_exit` latency profiling.
+Check out [ebpf_testing.md](./ebpf_testing.md) for the full `bpftrace -e` testing suite covering TGID thread maps, `/tmp` vs `/data` (`virtiofsd`) file I/O, TCP/UDP/DNS socket tracing, `mmap`/`mprotect`, and `kvm:kvm_exit` latency profiling.
 
----
+### Resource overhead benchmark
 
-### Test 7: Resource Overhead Benchmark
-
-Measure memory footprint (`RSS`) and pod startup timestamps:
+Compare resident memory (`RSS`) and startup timestamps:
 
 ```bash
-# Memory footprint (RSS in KB)
 ps -o pid,rss,vsz,comm -C demo-app
 ps -o pid,rss,vsz,comm -C cloud-hypervisor
 
-# Startup event timestamps
 kubectl describe pod app-distroless-runc | grep -E "Scheduled|Pulled|Started"
 kubectl describe pod app-distroless-kata | grep -E "Scheduled|Pulled|Started"
 ```
 
-**Observed Results:**
+On this setup, `runc` (`/demo-app`) sits around 2 MB RSS while `cloud-hypervisor` sits around 173 MB RSS (VMM, dedicated guest kernel, and guest agent combined).
 
-* **`runc` (`/demo-app`):** ~`2 MB` RSS.
-* **`kata-clh` (`cloud-hypervisor`):** ~`173 MB` RSS (includes VMM + dedicated guest kernel + guest agent).
-
----
-
-## 8. Summary Comparison Matrix
+## Summary comparison
 
 | Dimension | Hardened Distroless (`runc`) | Rootless Containers (`UserNS`) | Kata Containers (`kata-clh-runtime-rs`) |
 | --- | --- | --- | --- |
-| **Primary Isolation** | Minimal userland filesystem | UID/GID namespace remapping | Hardware virtualization (KVM microVM) |
-| **Kernel Boundary** | Shared host kernel | Shared host kernel | **Dedicated guest kernel per pod** |
-| **Network Stack** | Host kernel TCP/IP (`veth`) | Host kernel TCP/IP (`veth`) | **Dedicated guest TCP/IP (`virtio_net`)** |
-| **Host Process View** | Visible (`PID` on host) | Visible (unprivileged host UID) | Hidden inside `cloud-hypervisor` VMM |
-| **Host eBPF Visibility** | Full app syscall visibility | Full app syscall visibility | Blind to guest syscalls (sees VMM/KVM only) |
-| **`privileged: true` Impact** | Full host disk & kernel access | Scoped to user namespace | Trapped inside ephemeral microVM |
-| **Memory Overhead** | ~2 MB RSS | ~2 MB RSS | ~173 MB RSS (VMM + guest kernel) |
-| **Best Use Cases** | Trusted internal microservices | CI runners, multi-tenant trusted apps | Untrusted code, AI sandboxes, hostile multi-tenancy |
+| Primary isolation | Minimal userland filesystem | UID/GID namespace remapping | Hardware virtualization (KVM microVM) |
+| Kernel boundary | Shared host kernel | Shared host kernel | Dedicated guest kernel per pod |
+| Network stack | Host kernel TCP/IP (`veth`) | Host kernel TCP/IP (`veth`) | Dedicated guest TCP/IP (`virtio_net`) |
+| Host process view | Visible (`PID` on host) | Visible (unprivileged host UID) | Hidden inside `cloud-hypervisor` VMM |
+| Host eBPF visibility | Full app syscall visibility | Full app syscall visibility | Blind to guest syscalls (sees VMM and KVM only) |
+| `privileged: true` impact | Full host disk and kernel access | Scoped to user namespace | Trapped inside ephemeral microVM |
+| Memory overhead | ~2 MB RSS | ~2 MB RSS | ~173 MB RSS (VMM and guest kernel) |
+| Best use cases | Trusted internal microservices | CI runners, trusted multi-tenant apps | Untrusted code, AI sandboxes, hostile multi-tenancy |
 
----
-
-## 9. Cleanup
+## Cleanup
 
 ```bash
 kubectl delete -f ~/isolation_lab/isolation.yaml --ignore-not-found

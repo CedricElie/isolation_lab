@@ -1,19 +1,18 @@
-# Technical Note: Host-Level eBPF Syscall & Networking Observability (`runc` vs. Kata Containers)
+# Host-Level eBPF Syscall and Networking Observability (runc vs Kata Containers)
 
-## Overview
-This guide provides a hands-on **`bpftrace -e`** test suite for comparing **hardened Distroless containers (`runc` running Red Hat UBI 9 Micro)** against **Kata Containers (`kata-clh-runtime-rs` / Cloud Hypervisor microVMs)** on an Ubuntu 24.04 Kubernetes (`k3s`) host (`6.8.0-151-generic`).
+These notes walk through a set of `bpftrace -e` experiments comparing a hardened distroless container (`runc` running Red Hat UBI 9 Micro) against a Kata Container (`kata-clh-runtime-rs` with Cloud Hypervisor) on an Ubuntu 24.04 `k3s` host (`6.8.0-151-generic`).
 
-By attaching eBPF tracepoints to the **host Linux kernel**, we directly observe:
-1. Which application syscalls (file I/O, networking, memory, and privileged kernel probes) hit the shared host kernel under `runc`.
-2. How Kata Containers collapse application syscalls behind a dedicated guest Linux kernel (`6.18.62`), exposing only KVM `ioctl` calls and virtio I/O (`cloud-hypervisor` + `virtiofsd`) to the host.
-3. The practical **security vs. observability trade-off** for host-based eBPF agents (Cilium Tetragon, Falco, Tracee, Inspektor Gadget).
+By attaching eBPF tracepoints directly to the host kernel, we can see:
 
----
+- Which application syscalls (file I/O, networking, memory mappings, and privileged kernel probes) hit the shared host kernel under `runc`.
+- How Kata hides application syscalls behind its dedicated guest kernel (`6.18.62`), leaving only KVM `ioctl` calls and virtio I/O (`cloud-hypervisor` and `virtiofsd`) visible on the host.
+- What this means in practice for host-based eBPF security and observability agents like Cilium Tetragon, Falco, Tracee, and Inspektor Gadget.
 
-## 1. Architectural Mechanism & The Thread (`comm`) vs. Process (`pid`) Pitfall
+## How the boundary works (and the `comm` vs `pid` trap)
 
-* **Hardened Distroless (`runc`):** Although stripped of `/bin/sh`, `/usr/bin/bash`, `dnf`, and `rpm` and running as non-root `uid=65532`, the compiled binary executes natively as a host process. Every file access, socket call, memory mapping, and raw syscall invokes the **shared host Linux kernel** directly.
-* **Kata Container (`kata-clh-runtime-rs`):** The exact same binary executes inside a Cloud Hypervisor microVM running its own dedicated **guest Linux kernel** (`6.18.62`) and **virtual PCI `virtio_net` NIC**. Application syscalls are serviced inside the guest kernel; the host kernel only interacts with the `cloud-hypervisor` VMM threads (KVM `ioctl` / TAP I/O) and `virtiofsd` (shared mounted volumes).
+Even when a distroless container has no `/bin/sh`, `/usr/bin/bash`, `dnf`, or `rpm` and runs as non-root `uid=65532`, the Go binary still runs as a regular host process under `runc`. Every file open, socket call, memory mapping, and raw syscall goes straight into the shared host Linux kernel.
+
+Inside Kata (`kata-clh-runtime-rs`), the exact same binary runs inside a Cloud Hypervisor microVM with its own guest Linux kernel (`6.18.62`) and virtual PCI `virtio_net` NIC. Application syscalls stay inside the guest kernel; the host only sees the `cloud-hypervisor` VMM threads doing KVM `ioctl` or TAP I/O, plus `virtiofsd` handling mounted volumes.
 
 ```text
   [Host eBPF Probes: raw_syscalls / syscalls / kvm:kvm_exit]
@@ -39,37 +38,25 @@ By attaching eBPF tracepoints to the **host Linux kernel**, we directly observe:
                   Host Ubuntu Kernel (6.8.0)
 ```
 
-### Critical eBPF Caveat: Filter by `pid` (TGID), Not Just `comm`
-The Linux kernel truncates `comm` to 15 characters (`TASK_COMM_LEN - 1`) **per thread**. Inspecting live processes with `ps -L` reveals why filtering only by `comm == "cloud-hyperviso"` yields `0` syscalls:
+One important catch when writing `bpftrace` filters: Linux truncates `comm` to 15 characters (`TASK_COMM_LEN - 1`) per thread. If you only filter on `comm == "cloud-hyperviso"`, you will almost always get zero events because the main `cloud-hyperviso` thread just sits idle. Running `ps -L` shows why:
 
-* **`demo-app` (`runc`):** All Go threads share `comm == "demo-app"`.
-* **`cloud-hypervisor` (`kata-clh-runtime-rs`):** The main control thread (`comm == "cloud-hyperviso"`) sits idle, while active work runs on worker threads with **different `comm` names**:
-  * `vcpu0` — executes guest vCPU via KVM `ioctl(KVM_RUN)`
-  * `_net1_qp0` / `_net1_ctrl` — virtio-net TAP queue for off-pod traffic
-  * `_fs2` — virtio-fs queue for shared mounts
-  * `_disk0_q0` / `_vsock3` / `vmm`
-* **`virtiofsd` (`kata-clh-runtime-rs`):** Worker thread `vring_worker` handles host filesystem I/O for mounted volumes (such as Kubernetes `emptyDir` at `/data`).
+- `demo-app` (`runc`): all Go threads share `comm == "demo-app"`.
+- `cloud-hypervisor` (`kata-clh-runtime-rs`): the active worker threads each have their own `comm` name (`vcpu0` running `ioctl(KVM_RUN)`, `_net1_qp0` and `_net1_ctrl` for virtio-net TAP traffic, `_fs2` for virtio-fs, `_disk0_q0`, `_vsock3`, and `vmm`).
+- `virtiofsd` (`kata-clh-runtime-rs`): the `vring_worker` thread performs the actual host filesystem I/O for mounted volumes like Kubernetes `emptyDir` (`/data`).
 
-In `bpftrace`, **`pid` is the process TGID** (capturing all threads of a process), while `tid` is the individual thread ID. All test cases below filter by **`pid`** for an accurate, apples-to-apples comparison.
+In `bpftrace`, `pid` matches the process TGID (every thread in the process), while `tid` is the individual thread ID. Filtering by `pid` instead of `comm` captures the entire process tree cleanly.
 
----
+## Workload setup (v3 hardened Red Hat UBI 9 Micro)
 
-## 2. Workload Setup (`v3` — Hardened Red Hat UBI 9 Micro)
+The workload lives in `./distroless-demo/main.go` and `./distroless-demo/Dockerfile`. Every 3 seconds (configurable via `DEMO_INTERVAL`), it runs:
 
-The instrumented demo workload lives in `./distroless-demo/main.go` and `./distroless-demo/Dockerfile` (hardened `registry.access.redhat.com/ubi9/ubi-micro:latest`, shells removed, `USER 65532:65532`). Every 3 seconds (`DEMO_INTERVAL`), it executes:
+- File and procfs reads on `/etc/hostname` and `/proc/self/status` (`openat`, `read`, `fstat`, `close`).
+- Temp file create, read, and delete in both `/tmp` (container rootfs/tmpfs) and `/data` (mounted `emptyDir` volume).
+- Multi-layer network calls: loopback HTTP (`127.0.0.1:8080/healthz`), loopback UDP echo (`127.0.0.1:8081`), CoreDNS lookup (`kubernetes.default.svc.cluster.local`), Kubernetes API TCP and TLS handshake (`:443`), cross-pod Service HTTP (`runc` to `kata` and back via `PEER_URL`), and a raw packet-sniffer socket probe (`socket(AF_PACKET, SOCK_RAW, ETH_P_ALL)`).
+- Memory management calls (`mmap`, `mprotect`, `munmap`).
+- Direct privileged kernel probes without a shell: raw `syscall.Syscall` calls to `bpf()` (`321`) and `io_uring_setup()` (`425`).
 
-1. **File & Procfs Reads:** `/etc/hostname`, `/proc/self/status` (`openat`, `read`, `fstat`, `close`).
-2. **Local vs. Mounted Volume Writes:** Creates/reads/deletes temp files in `/tmp` (container rootfs/tmpfs) and `/data` (`emptyDir` volume).
-3. **Multi-Layer Networking:**
-   * Loopback HTTP (`127.0.0.1:8080/healthz`) and Loopback UDP echo (`127.0.0.1:8081`)
-   * Cluster DNS lookup (`kubernetes.default.svc.cluster.local` via CoreDNS UDP/53)
-   * Cluster API TCP + TLS handshake (`$KUBERNETES_SERVICE_HOST:443`)
-   * Cross-pod Service HTTP (`runc` ↔ `kata` via `PEER_URL`)
-   * Raw packet-sniffer socket probe (`socket(AF_PACKET, SOCK_RAW, ETH_P_ALL)`)
-4. **Memory Manipulation:** `mmap`, `mprotect`, `munmap`.
-5. **Direct Privileged Kernel Probes (No Shell):** Raw `syscall.Syscall` to `bpf()` (`321`) and `io_uring_setup()` (`425`).
-
-### Build, Import & Deploy
+If you have not deployed `v3` yet (or just ran `./bootstrap.sh`, you can skip this):
 
 ```bash
 cd ~/isolation_lab/distroless-demo
@@ -82,17 +69,15 @@ kubectl apply -f isolation.yaml
 kubectl wait --for=condition=Ready pod/app-distroless-runc pod/app-distroless-kata --timeout=60s
 ```
 
----
+## Prerequisites and grabbing the live PIDs
 
-## 3. Prerequisites & PID Discovery Helper
-
-Install `bpftrace` on the Ubuntu worker node:
+Make sure `bpftrace` is installed on the Ubuntu host:
 
 ```bash
 sudo apt-get update && sudo apt-get install -y bpftrace
 ```
 
-Export the live TGIDs once in your terminal before running any test case below:
+Export the live TGIDs once in your shell so all the `bpftrace -e` commands below can reuse them:
 
 ```bash
 export RUNC_PID=$(pgrep -x demo-app | head -n1)
@@ -102,12 +87,11 @@ export VFS_PID=$(pgrep -x virtiofsd | tail -n1)
 echo "runc demo-app=$RUNC_PID | kata cloud-hypervisor=$CLH_PID | kata virtiofsd=$VFS_PID"
 ```
 
----
+## Testing cases with `bpftrace -e`
 
-## 4. `bpftrace -e` Testing Cases
+### Full process-tree (TGID) syscall surface and thread map
 
-### Case 1: Full Process-Tree (TGID) Syscall Surface & Thread Map
-Count **all** syscalls entering the host kernel across `demo-app` (`runc`), all threads of `cloud-hypervisor` (`kata`), and `virtiofsd` (`kata`) over a 6-second window:
+Count every syscall entering the host kernel from `demo-app` (`runc`), all threads of `cloud-hypervisor` (`kata`), and `virtiofsd` (`kata`) over 6 seconds:
 
 ```bash
 sudo bpftrace -e "
@@ -117,19 +101,14 @@ tracepoint:raw_syscalls:sys_enter /pid == $RUNC_PID || pid == $CLH_PID || pid ==
 interval:s:6 { exit(); }"
 ```
 
-**What to Look For (`x86_64` syscall IDs):**
-* **`demo-app` (`runc`):** Exposes dozens of distinct application & Go runtime syscalls directly to the host kernel:
-  * File I/O: `257` (`openat`), `0` (`read`), `1` (`write`), `3` (`close`), `263` (`unlinkat`)
-  * Networking: `41` (`socket`), `42` (`connect`), `44` (`sendto`), `45` (`recvfrom`)
-  * Memory: `9` (`mmap`), `10` (`mprotect`), `11` (`munmap`)
-  * Kernel attack-surface probes: `321` (`bpf`), `425` (`io_uring_setup`)
-  * Runtime: `35` (`nanosleep`), `202` (`futex`), `281` (`epoll_pwait`)
-* **`cloud-hypervisor` (`kata`):** Zero application syscalls. Activity appears on worker threads like `vcpu0` (dominated by `16` = `ioctl` for `KVM_RUN`), `_net1_qp0` (`read`/`write` on TAP fd), and `_fs2` / `vring_worker` (`virtiofsd`).
+What stands out in the `x86_64` syscall IDs:
 
----
+- `demo-app` (`runc`) hits the host kernel with a wide mix of application and Go runtime syscalls: `257` (`openat`), `0` (`read`), `1` (`write`), `3` (`close`), `263` (`unlinkat`), `41` (`socket`), `42` (`connect`), `44` (`sendto`), `45` (`recvfrom`), `9` (`mmap`), `10` (`mprotect`), `11` (`munmap`), `321` (`bpf`), `425` (`io_uring_setup`), `35` (`nanosleep`), `202` (`futex`), and `281` (`epoll_pwait`).
+- `cloud-hypervisor` (`kata`) shows zero application syscalls. Instead you see `vcpu0` dominated by `16` (`ioctl` for `KVM_RUN`), `_net1_qp0` doing TAP `read`/`write`, and `_fs2` / `vring_worker` handling shared mounts.
 
-### Case 2: File I/O & `virtiofsd` Shared-Volume Boundary
-Stream live file-open and file-delete syscalls on the host kernel to distinguish container-local `/tmp` from mounted `emptyDir` (`/data`):
+### File I/O and the `virtiofsd` shared-volume boundary
+
+Stream file open and delete syscalls on the host kernel to compare container-local `/tmp` against the mounted `emptyDir` at `/data`:
 
 ```bash
 sudo bpftrace -e "
@@ -141,16 +120,11 @@ tracepoint:syscalls:sys_enter_unlinkat /pid == $RUNC_PID || pid == $CLH_PID || p
 }"
 ```
 
-**Expected Behavior:**
-* **`app-distroless-runc` (`demo-app`):** Every read (`/etc/hostname`, `/proc/self/status`) and every temp file write/delete in both `/tmp/demo-probe-*.tmp` and `/data/demo-probe-*.tmp` streams directly on the host kernel.
-* **`app-distroless-kata`:**
-  * `/etc/hostname`, `/proc/self/status`, and `/tmp/demo-probe-*.tmp` produce **zero** host `openat`/`unlinkat` events (resolved inside the microVM's guest kernel).
-  * Writes to the Kubernetes `emptyDir` mount (`/data/demo-probe-*.tmp`) cross into `virtiofsd` (`vring_worker`), clearly illustrating where the host shared-storage boundary sits.
+In `app-distroless-runc`, every read (`/etc/hostname`, `/proc/self/status`) and every temp file write/delete in both `/tmp` and `/data` shows up directly on the host. In `app-distroless-kata`, `/etc/hostname`, `/proc/self/status`, and `/tmp/demo-probe-*.tmp` stay completely inside the guest kernel (zero host events), while writes to `/data/demo-probe-*.tmp` show up through `virtiofsd` (`vring_worker`), clearly marking where the shared-storage boundary sits.
 
----
+### Network socket, connect, and raw packet-sniffer (`AF_PACKET`) tracing
 
-### Case 3: Network Socket, Connect & Raw Packet-Sniffer (`AF_PACKET`) Tracing
-Compare how TCP, UDP, DNS, loopback, peer HTTP, and raw packet-sniffer sockets appear on the host kernel:
+Trace TCP, UDP, DNS, loopback, peer HTTP, and raw packet-sniffer sockets hitting the host kernel:
 
 ```bash
 sudo bpftrace -e "
@@ -166,12 +140,11 @@ tracepoint:syscalls:sys_enter_sendto /pid == $RUNC_PID || pid == $CLH_PID/ {
 }"
 ```
 
-**Expected Behavior:**
-* **`app-distroless-runc` (`demo-app`):** Streams continuous `SOCKET`, `CONNECT`, and `SENDTO` calls for loopback HTTP (`127.0.0.1:8080`), loopback UDP (`127.0.0.1:8081`), CoreDNS UDP/53, k8s API TLS (`:443`), peer Service HTTP, and **`family=17` (`AF_PACKET`) `type=3` (`SOCK_RAW`)**.
-* **`app-distroless-kata`:** **Zero** `socket`/`connect`/`sendto` syscalls from the application on the host kernel.
+`demo-app` (`runc`) streams continuous `SOCKET`, `CONNECT`, and `SENDTO` calls for loopback HTTP, loopback UDP, CoreDNS UDP/53, Kubernetes API TLS, peer Service HTTP, and `family=17` (`AF_PACKET`, `type=3` `SOCK_RAW`). Kata produces zero application socket syscalls on the host.
 
-#### Case 3b: Observing Kata Off-Pod Traffic at the Host NIC Layer (`net:net_dev_xmit`)
-While host eBPF cannot see Kata's app-level socket syscalls (or loopback traffic), outbound packets from the microVM still traverse the host CNI/TAP interface:
+### Observing Kata off-pod traffic at the host NIC layer (`net:net_dev_xmit`)
+
+Even though host eBPF cannot see Kata's app-level socket syscalls or loopback traffic, outbound packets leaving the microVM still pass through the host CNI/TAP interface:
 
 ```bash
 RUNC_IP=$(kubectl get pod app-distroless-runc -o jsonpath='{.status.podIP}')
@@ -184,12 +157,11 @@ tracepoint:net:net_dev_xmit /pid == $RUNC_PID || pid == $CLH_PID/ {
 interval:s:6 { exit(); }"
 ```
 
-*(Combine this with `curl -s http://$RUNC_IP:8080/net-bench` and `curl -s http://$KATA_IP:8080/net-bench` to generate burst traffic during the 6-second capture.)*
+While that 6-second capture runs, you can trigger a quick burst from another terminal with `curl -s http://$RUNC_IP:8080/net-bench` and `curl -s http://$KATA_IP:8080/net-bench`.
 
----
+### Direct kernel attack-surface probe (`bpf()` and `io_uring_setup()` without a shell)
 
-### Case 4: Direct Kernel Attack-Surface Probe (`bpf()` & `io_uring_setup()` Without a Shell)
-Demonstrate that removing `/bin/sh` (distroless) does **not** prevent a compromised binary from reaching sensitive host kernel syscalls:
+This is usually the clearest demo for showing why removing `/bin/sh` does not protect the host kernel from a compromised binary:
 
 ```bash
 sudo bpftrace -e "
@@ -203,14 +175,11 @@ tracepoint:syscalls:sys_enter_socket /(pid == $RUNC_PID || pid == $CLH_PID) && a
 }"
 ```
 
-**Expected Behavior:**
-* **`app-distroless-runc`:** Fires every 3 seconds with live `HOST KERNEL HIT!` (`321`, `425`) and `HOST AF_PACKET!` alerts — proving a non-root, shell-less distroless workload still invokes the shared host kernel's syscall dispatcher directly.
-* **`app-distroless-kata`:** Complete silence (**0** hits on the host kernel). Every probe is trapped inside the disposable Kata guest kernel.
+Every 3 seconds, `app-distroless-runc` fires live `HOST KERNEL HIT!` (`321`, `425`) and `HOST AF_PACKET!` events even though it runs as `uid=65532` with no shell. `app-distroless-kata` stays completely silent on the host because every probe is trapped inside the disposable guest kernel.
 
----
+### Memory manipulation syscalls (`mmap` and `mprotect`)
 
-### Case 5: Memory Manipulation Syscalls (`mmap` & `mprotect`)
-Trace dynamic memory allocations and page-permission changes (commonly monitored by runtime security engines for exploit/shellcode activity):
+Trace anonymous memory mappings and page-permission flips (the kind of pattern runtime security tools monitor for shellcode or JIT abuse):
 
 ```bash
 sudo bpftrace -e "
@@ -222,14 +191,11 @@ tracepoint:syscalls:sys_enter_mprotect /pid == $RUNC_PID || pid == $CLH_PID/ {
 }"
 ```
 
-**Expected Behavior:**
-* **`app-distroless-runc`:** Host kernel logs every `MMAP` (`len=4096`, `prot=0x3` RW) and `MPROTECT` (`len=4096`, `prot=0x1` RO) from `demo-app`.
-* **`app-distroless-kata`:** Zero `mmap`/`mprotect` events visible on the host from the workload.
+Under `runc`, the host sees every `MMAP` (`len=4096`, `prot=0x3`) and `MPROTECT` (`len=4096`, `prot=0x1`) from `demo-app`. Under Kata, nothing from the app shows up on the host.
 
----
+### KVM VM exits and host syscall latency profile
 
-### Case 6: KVM VM-Exit Count & Host Syscall Latency Profile
-Quantify the hypervisor boundary (`kvm:kvm_exit` events) and compare host syscall duration distributions (`ns`) over a 6-second window:
+Compare hardware VM exits (`kvm:kvm_exit`) and host syscall duration histograms over 6 seconds:
 
 ```bash
 sudo bpftrace -e "
@@ -246,14 +212,10 @@ tracepoint:raw_syscalls:sys_exit /@start[tid]/ {
 interval:s:6 { exit(); }"
 ```
 
-**Expected Behavior:**
-* **`@kvm_exits`:** `runc` produces **0** KVM exits (native host execution); Kata's `vcpu0` thread records hardware VM exits (timers, HLT, virtio MMIO/PIO notifications).
-* **`@syscall_latency_ns`:** Contrasts sub-microsecond/microsecond host syscalls in `demo-app` (`runc`) against longer blocking `ioctl(KVM_RUN)` intervals on Kata's `vcpu0` thread (which stay inside guest mode until a VM exit occurs).
+`runc` records zero KVM exits since it runs directly on the host kernel, with fast microsecond syscalls in `@syscall_latency_ns`. Kata's `vcpu0` thread records hardware VM exits (timers, HLT, virtio notifications) and shows longer `ioctl(KVM_RUN)` durations while the thread spends time executing inside guest mode.
 
----
+## Main takeaways
 
-## 5. Key Engineering Takeaways
-
-1. **Attack Surface Reduction:** In a hardened distroless (`runc`) container, removing `/bin/sh` stops naive post-exploitation shell commands, but an attacker with code execution can still invoke any of the ~350+ host Linux syscalls (`bpf`, `io_uring`, `AF_PACKET`, `netfilter`, filesystem bugs) directly against the shared host kernel. Under Kata Containers, those syscalls hit an ephemeral guest kernel; the host kernel only exposes the narrow KVM `ioctl` + virtio interface to the VMM.
-2. **Storage & Network Boundaries Still Matter:** Even under Kata, shared volumes (`emptyDir` / `hostPath`) cross `virtiofsd` (`vring_worker`) and off-pod packets traverse the host CNI/TAP interface (`_net1_qp0`). Defense-in-depth still requires Kubernetes `NetworkPolicy` and least-privilege volume mounts.
-3. **The Runtime Observability Trade-Off:** Host-based eBPF security and observability agents (Cilium Tetragon, Falco eBPF, Tracee, Inspektor Gadget) effortlessly inspect every syscall made by `runc` containers from the host node, **but are completely blind to application syscalls inside Kata microVMs**. Observing and securing Kata workloads requires shifting telemetry to CNI L3–L7 network policies, VMM/hypervisor-level auditing, or in-guest agents.
+- Stripping `/bin/sh` with a distroless image stops basic post-exploitation shell commands, but an attacker with code execution can still reach the host Linux kernel's ~350+ syscalls (`bpf`, `io_uring`, `AF_PACKET`, `netfilter`, filesystem bugs) directly. With Kata, those calls hit an ephemeral guest kernel and the host only exposes a narrow KVM `ioctl` and virtio surface to the VMM.
+- Shared volumes (`emptyDir` or `hostPath`) still cross `virtiofsd`, and off-pod traffic still crosses the host CNI/TAP interface, so Kubernetes `NetworkPolicy` and least-privilege mounts still matter even with Kata.
+- There is a real observability trade-off: host-level eBPF agents (Tetragon, Falco, Tracee, Inspektor Gadget) see every syscall made by `runc` pods, but are blind to application syscalls inside Kata microVMs. For Kata workloads, you need to rely on CNI L3 to L7 telemetry and network policies, VMM auditing, or in-guest agents instead.
