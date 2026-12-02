@@ -1,14 +1,51 @@
 apiVersion: v1
+kind: Service
+metadata:
+  name: svc-distroless-runc
+spec:
+  selector:
+    runtime: runc
+  ports:
+  - name: http
+    port: 8080
+    targetPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: svc-distroless-kata
+spec:
+  selector:
+    runtime: kata-clh
+  ports:
+  - name: http
+    port: 8080
+    targetPort: 8080
+---
+apiVersion: v1
 kind: Pod
 metadata:
   name: app-distroless-runc
   labels:
     runtime: runc
 spec:
+  securityContext:
+    fsGroup: 65532
   containers:
   - name: app
-    image: localhost/distroless-demo:v2
+    image: localhost/distroless-demo:v3
     imagePullPolicy: Never
+    env:
+    - name: PEER_URL
+      value: "http://svc-distroless-kata:8080/healthz"
+    ports:
+    - containerPort: 8080
+    volumeMounts:
+    - name: shared-data
+      mountPath: /data
+  volumes:
+  - name: shared-data
+    emptyDir: {}
 ---
 apiVersion: v1
 kind: Pod
@@ -17,8 +54,21 @@ metadata:
   labels:
     runtime: kata-clh
 spec:
-  runtimeClassName: kata-clh
+  runtimeClassName: kata-clh-runtime-rs # kata-clh
+  securityContext:
+    fsGroup: 65532
   containers:
   - name: app
-    image: localhost/distroless-demo:v2
+    image: localhost/distroless-demo:v3
     imagePullPolicy: Never
+    env:
+    - name: PEER_URL
+      value: "http://svc-distroless-runc:8080/healthz"
+    ports:
+    - containerPort: 8080
+    volumeMounts:
+    - name: shared-data
+      mountPath: /data
+  volumes:
+  - name: shared-data
+    emptyDir: {}
