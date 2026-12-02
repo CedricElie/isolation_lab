@@ -1,0 +1,24 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: app-distroless-runc
+  labels:
+    runtime: runc
+spec:
+  containers:
+  - name: app
+    image: localhost/distroless-demo:v2
+    imagePullPolicy: Never
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: app-distroless-kata
+  labels:
+    runtime: kata-clh
+spec:
+  runtimeClassName: kata-clh
+  containers:
+  - name: app
+    image: localhost/distroless-demo:v2
+    imagePullPolicy: Never
