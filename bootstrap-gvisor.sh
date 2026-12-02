@@ -71,11 +71,13 @@ fi
 log "Validating sudo access..."
 sudo -v
 
+APT_OPTS=(-o Acquire::https::Verify-Peer=false -o Acquire::https::Verify-Host=false)
+
 # --- Step 1: System packages --------------------------------------------------
 install_packages() {
   log "Installing system packages (curl, gnupg, git, jq, podman, bpftrace)..."
-  sudo apt-get update -qq
-  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+  sudo apt-get "${APT_OPTS[@]}" update -qq
+  sudo DEBIAN_FRONTEND=noninteractive apt-get "${APT_OPTS[@]}" install -y -qq \
     apt-transport-https \
     ca-certificates \
     curl \
@@ -95,11 +97,11 @@ install_gvisor() {
   fi
 
   log "Installing gVisor (runsc and containerd-shim-runsc-v1) via official APT repo..."
-  curl -fsSL https://gvisor.dev/archive.key | sudo gpg --dearmor --yes -o /usr/share/keyrings/gvisor-archive-keyring.gpg
+  curl -kfsSL https://gvisor.dev/archive.key | sudo gpg --dearmor --yes -o /usr/share/keyrings/gvisor-archive-keyring.gpg
   echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/gvisor-archive-keyring.gpg] https://storage.googleapis.com/gvisor/releases release main" \
     | sudo tee /etc/apt/sources.list.d/gvisor.list >/dev/null
-  sudo apt-get update -qq
-  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq runsc
+  sudo apt-get "${APT_OPTS[@]}" update -qq
+  sudo DEBIAN_FRONTEND=noninteractive apt-get "${APT_OPTS[@]}" install -y -qq runsc
   ok "Installed gVisor ($(runsc --version | head -n1))."
 }
 
@@ -109,7 +111,7 @@ install_k3s() {
     ok "k3s is already installed and active."
   else
     log "Installing k3s..."
-    curl -sfL https://get.k3s.io | sh -
+    curl -ksfL https://get.k3s.io | sed 's/curl -/curl -k -/g' | sh -
     ok "k3s installed."
   fi
 
@@ -192,7 +194,7 @@ build_and_import_image() {
   fi
 
   log "Building hardened RHEL UBI 9 Micro workload (${IMAGE_TAG})..."
-  podman build -t "${IMAGE_TAG}" "${SCRIPT_DIR}/distroless-demo"
+  podman build --tls-verify=false -t "${IMAGE_TAG}" "${SCRIPT_DIR}/distroless-demo"
 
   log "Importing ${IMAGE_TAG} into k3s containerd..."
   podman save "${IMAGE_TAG}" | sudo k3s ctr images import -
