@@ -5,12 +5,13 @@ A practical, reproducible Kubernetes lab demonstrating the architectural securit
 ---
 
 ## Table of Contents
-1. [Architecture & Threat Model](#1-architecture--threat-model)
-2. [Lab Prerequisites & VM Setup](#2-lab-prerequisites--vm-setup)
-3. [Cluster Setup: k3s + Kata Containers](#3-cluster-setup-k3s--kata-containers)
-4. [Building the Hardened UBI-Micro Distroless Workload](#4-building-the-hardened-ubi-micro-distroless-workload)
-5. [Deploying Side-by-Side Comparison Pods & Peer Services](#5-deploying-side-by-side-comparison-pods--peer-services)
-6. [Verification & Security Tests](#6-verification--security-tests)
+1. [Quick Start: One-Command Bootstrap](#1-quick-start-one-command-bootstrap)
+2. [Architecture & Threat Model](#2-architecture--threat-model)
+3. [Lab Prerequisites & VM Setup](#3-lab-prerequisites--vm-setup)
+4. [Manual Cluster Setup: k3s + Kata Containers](#4-manual-cluster-setup-k3s--kata-containers)
+5. [Building the Hardened UBI-Micro Distroless Workload](#5-building-the-hardened-ubi-micro-distroless-workload)
+6. [Deploying Side-by-Side Comparison Pods & Peer Services](#6-deploying-side-by-side-comparison-pods--peer-services)
+7. [Verification & Security Tests](#7-verification--security-tests)
    - [Test 1: Startup Isolation Report (RHEL Userland vs. Host/Guest Kernel)](#test-1-startup-isolation-report-rhel-userland-vs-hostguest-kernel)
    - [Test 2: Host Process & Hypervisor Boundary](#test-2-host-process--hypervisor-boundary)
    - [Test 3: Kernel Ring Buffer & Hardware Visibility](#test-3-kernel-ring-buffer--hardware-visibility)
@@ -18,12 +19,41 @@ A practical, reproducible Kubernetes lab demonstrating the architectural securit
    - [Test 5: Live Network Stack & Latency Benchmark](#test-5-live-network-stack--latency-benchmark)
    - [Test 6: Host-Level eBPF Syscall Tracing (`bpftrace -e`)](#test-6-host-level-ebpf-syscall-tracing-bpftrace--e)
    - [Test 7: Resource Overhead Benchmark](#test-7-resource-overhead-benchmark)
-7. [Summary Comparison Matrix](#7-summary-comparison-matrix)
-8. [Cleanup](#8-cleanup)
+8. [Summary Comparison Matrix](#8-summary-comparison-matrix)
+9. [Cleanup](#9-cleanup)
 
 ---
 
-## 1. Architecture & Threat Model
+## 1. Quick Start: One-Command Bootstrap
+
+To reproduce the entire lab on the fly on a fresh **Ubuntu 24.04 LTS (`amd64`)** VM with KVM/nested virtualization enabled, run [`./bootstrap.sh`](./bootstrap.sh):
+
+```bash
+git clone https://github.com/CedricElie/isolation_lab.git
+cd isolation_lab
+./bootstrap.sh
+```
+
+**What `./bootstrap.sh` automates (idempotently):**
+1. Verifies hardware/nested KVM support (`/dev/kvm` + `vmx`/`svm`).
+2. Installs `podman`, `bpftrace`, `curl`, `git`, and `jq`.
+3. Installs single-node `k3s` and configures `~/.kube/config`.
+4. Installs `helm` v3 and deploys **Kata Containers** (`kata-deploy` OCI chart for `k3s`, verifying `kata-clh-runtime-rs`).
+5. Builds `localhost/distroless-demo:v3` (**Red Hat UBI 9 Micro** hardened distroless image) and imports it into `k3s` `containerd`.
+6. Deploys `app-distroless-runc`, `app-distroless-kata`, and their peer Services from `isolation.yaml`, then prints live Pod IPs, host PIDs, and demo commands.
+
+**Useful Bootstrap Flags:**
+```bash
+./bootstrap.sh --redeploy-only   # Rebuild v3 image and redeploy pods after code edits
+./bootstrap.sh --skip-deploy     # Install k3s, Kata, podman, and bpftrace only
+./bootstrap.sh --help            # Show all options
+```
+
+> Prefer to understand or run each step manually? Follow Sections 3–6 below.
+
+---
+
+## 2. Architecture & Threat Model
 
 A common misconception in container security is that **Distroless images** and **MicroVMs** solve the same problem:
 
@@ -56,7 +86,7 @@ A common misconception in container security is that **Distroless images** and *
 
 ---
 
-## 2. Lab Prerequisites & VM Setup
+## 3. Lab Prerequisites & VM Setup
 
 ### Hardware / Hypervisor Requirements
 
@@ -78,11 +108,13 @@ ls -l /dev/kvm                       # Must exist (crw-rw----)
 
 ---
 
-## 3. Cluster Setup: k3s + Kata Containers
+## 4. Manual Cluster Setup: k3s + Kata Containers
+
+> **Tip:** Run `./bootstrap.sh` to execute Sections 4–6 automatically.
 
 > **Note:** Avoid `kind` or `minikube` for Kata labs; running Kubernetes nodes inside Docker containers introduces double-nested virtualization and cgroup/storage conflicts. Single-node `k3s` provides native `containerd` integration.
 
-### 3.1 Install k3s
+### 4.1 Install k3s
 
 ```bash
 curl -sfL https://get.k3s.io | sh -
@@ -99,7 +131,7 @@ echo 'export KUBECONFIG=~/.kube/config' >> ~/.bashrc
 kubectl get nodes
 ```
 
-### 3.2 Install Helm & Deploy Kata Containers
+### 4.2 Install Helm & Deploy Kata Containers
 
 Kata Containers is deployed via its official OCI Helm chart, configuring `k8sDistribution=k3s` to automatically wire up k3s's embedded `containerd`:
 
@@ -116,7 +148,7 @@ helm install kata-deploy \
   --wait --timeout 10m
 ```
 
-### 3.3 Verify Registered RuntimeClasses
+### 4.3 Verify Registered RuntimeClasses
 
 ```bash
 kubectl get runtimeclass
@@ -126,7 +158,7 @@ Expected output includes `kata`, `kata-clh`, `kata-clh-runtime-rs` (Rust shim + 
 
 ---
 
-## 4. Building the Hardened UBI-Micro Distroless Workload
+## 5. Building the Hardened UBI-Micro Distroless Workload
 
 This repository includes the full Go demo binary and multi-stage Dockerfile under `./distroless-demo/`:
 
@@ -136,13 +168,13 @@ This repository includes the full Go demo binary and multi-stage Dockerfile unde
   * Exposes HTTP endpoints on `:8080` (`/` report, `/healthz`, `/net-bench` micro-benchmark) and a loopback UDP echo server on `:8081`.
   * Runs a periodic multi-category syscall & networking showcase every 3 seconds (`DEMO_INTERVAL`): file/procfs reads, `/tmp` vs. `/data` (`emptyDir`) writes, loopback HTTP/UDP, CoreDNS lookup, Kubernetes API TLS handshake, cross-pod peer HTTP, `AF_PACKET` raw socket probe, `mmap`/`mprotect`, and direct raw `bpf()` / `io_uring_setup()` syscalls without a shell.
 
-### 4.1 Install Podman & `bpftrace`
+### 5.1 Install Podman & `bpftrace`
 
 ```bash
 sudo apt-get update && sudo apt-get install -y podman bpftrace
 ```
 
-### 4.2 Build and Import Image (`v3`) into k3s `containerd`
+### 5.2 Build and Import Image (`v3`) into k3s `containerd`
 
 ```bash
 cd ~/isolation_lab/distroless-demo
@@ -155,7 +187,7 @@ sudo k3s ctr images ls | grep distroless-demo
 
 ---
 
-## 5. Deploying Side-by-Side Comparison Pods & Peer Services
+## 6. Deploying Side-by-Side Comparison Pods & Peer Services
 
 Deploy `./isolation.yaml`, which creates:
 * `app-distroless-runc` (default `runc` runtime) and `app-distroless-kata` (`runtimeClassName: kata-clh-runtime-rs`) running the identical `localhost/distroless-demo:v3` image with an `emptyDir` mounted at `/data`.
@@ -170,7 +202,7 @@ kubectl get pods,svc -o wide
 
 ---
 
-## 6. Verification & Security Tests
+## 7. Verification & Security Tests
 
 ### Test 1: Startup Isolation Report (RHEL Userland vs. Host/Guest Kernel)
 
@@ -332,7 +364,7 @@ kubectl describe pod app-distroless-kata | grep -E "Scheduled|Pulled|Started"
 
 ---
 
-## 7. Summary Comparison Matrix
+## 8. Summary Comparison Matrix
 
 | Dimension | Hardened Distroless (`runc`) | Rootless Containers (`UserNS`) | Kata Containers (`kata-clh-runtime-rs`) |
 | --- | --- | --- | --- |
@@ -347,7 +379,7 @@ kubectl describe pod app-distroless-kata | grep -E "Scheduled|Pulled|Started"
 
 ---
 
-## 8. Cleanup
+## 9. Cleanup
 
 ```bash
 kubectl delete -f ~/isolation_lab/isolation.yaml --ignore-not-found
