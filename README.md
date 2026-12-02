@@ -26,6 +26,19 @@ Handy flags if you are iterating on the workload or already have k3s installed:
 
 If you prefer running everything by hand, the manual steps are below.
 
+### No-KVM alternative with gVisor (`runsc`)
+
+If you are on a VM without `/dev/kvm` or nested virtualization (such as a standard cloud VM or an M1/M2 Mac), use [`./bootstrap-gvisor.sh`](./bootstrap-gvisor.sh) instead. It installs gVisor (`runsc` using `systrap`, no KVM needed), wires `runsc` into `k3s` containerd, and deploys `app-distroless-runc` alongside `app-distroless-gvisor` from [`isolation-gvisor.yaml`](./isolation-gvisor.yaml):
+
+```bash
+./bootstrap-gvisor.sh                 # full install and deploy without KVM
+./bootstrap-gvisor.sh --redeploy-only # rebuild v3 and redeploy pods
+./bootstrap-gvisor.sh --cleanup       # remove lab pods, services, RuntimeClass, and images
+./bootstrap-gvisor.sh --cleanup-all   # full teardown including k3s
+```
+
+gVisor runs a user-space Linux kernel (Sentry) rather than a hardware microVM, so it still isolates `/proc/version`, hides host kernel modules, runs a user-space TCP/IP stack (`netstack`), and blocks direct host `bpf()`, `io_uring_setup()`, and `AF_PACKET` syscalls on host `bpftrace`.
+
 ## Architecture and threat model
 
 A lot of people mix up what distroless images and microVMs actually isolate:
