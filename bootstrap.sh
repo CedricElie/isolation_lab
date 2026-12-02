@@ -13,6 +13,8 @@ KUBECONFIG_PATH="${HOME}/.kube/config"
 REDEPLOY_ONLY=false
 SKIP_DEPLOY=false
 SKIP_KVM_CHECK=false
+CLEANUP=false
+CLEANUP_ALL=false
 
 # --- Formatting helpers -------------------------------------------------------
 GREEN='\033[0;32m'
@@ -38,6 +40,8 @@ Options:
   --redeploy-only   Skip OS/k3s/Helm/Kata installation; rebuild & redeploy pods only
   --skip-deploy     Install prerequisites (k3s, Kata, bpftrace, podman) without deploying pods
   --skip-kvm-check  Continue even if /dev/kvm is not detected (Kata pods will fail without KVM)
+  --cleanup         Remove lab pods, services, privileged test pods, and demo images (keep k3s/Kata)
+  --cleanup-all     Full teardown: remove lab resources, uninstall Kata Containers and k3s
   -h, --help        Show this help message
 EOF
 }
@@ -47,6 +51,8 @@ while [[ $# -gt 0 ]]; do
     --redeploy-only)  REDEPLOY_ONLY=true; shift ;;
     --skip-deploy)    SKIP_DEPLOY=true; shift ;;
     --skip-kvm-check) SKIP_KVM_CHECK=true; shift ;;
+    --cleanup)        CLEANUP=true; shift ;;
+    --cleanup-all)    CLEANUP_ALL=true; shift ;;
     -h|--help)        usage; exit 0 ;;
     *)                err "Unknown option: $1"; usage; exit 1 ;;
   esac
@@ -236,7 +242,81 @@ print_summary() {
   echo "========================================================================"
 }
 
+# --- Cleanup functions --------------------------------------------------------
+cleanup_workloads() {
+  export KUBECONFIG="${KUBECONFIG_PATH}"
+
+  if command -v kubectl >/dev/null 2>&1 && [[ -f "${KUBECONFIG_PATH}" ]]; then
+    log "Deleting lab pods and services..."
+    if [[ -f "${SCRIPT_DIR}/isolation.yaml" ]]; then
+      kubectl delete -f "${SCRIPT_DIR}/isolation.yaml" --ignore-not-found || true
+    else
+      kubectl delete pod app-distroless-runc app-distroless-kata --ignore-not-found || true
+      kubectl delete svc svc-distroless-runc svc-distroless-kata --ignore-not-found || true
+    fi
+    kubectl delete pod priv-test-runc priv-test-kata --ignore-not-found || true
+    ok "Kubernetes lab workloads removed."
+  else
+    warn "kubectl or ${KUBECONFIG_PATH} not found; skipping Kubernetes resource deletion."
+  fi
+
+  if command -v k3s >/dev/null 2>&1 && systemctl is-active --quiet k3s; then
+    log "Removing ${IMAGE_TAG} from k3s containerd..."
+    sudo k3s ctr images rm "${IMAGE_TAG}" >/dev/null 2>&1 || true
+    ok "Cleaned up k3s containerd demo image."
+  fi
+
+  if command -v podman >/dev/null 2>&1; then
+    log "Removing ${IMAGE_TAG} from local podman storage..."
+    podman rmi -f "${IMAGE_TAG}" >/dev/null 2>&1 || true
+    ok "Cleaned up local podman demo image."
+  fi
+}
+
+cleanup_all() {
+  cleanup_workloads
+
+  export KUBECONFIG="${KUBECONFIG_PATH}"
+  if command -v helm >/dev/null 2>&1 && [[ -f "${KUBECONFIG_PATH}" ]]; then
+    if helm status kata-deploy -n kube-system >/dev/null 2>&1; then
+      log "Uninstalling kata-deploy Helm release..."
+      helm uninstall kata-deploy -n kube-system --wait --timeout 5m || true
+      ok "Kata Containers uninstalled."
+    fi
+  fi
+
+  if [[ -x /usr/local/bin/k3s-uninstall.sh ]]; then
+    log "Uninstalling k3s..."
+    sudo /usr/local/bin/k3s-uninstall.sh
+    ok "k3s uninstalled."
+  else
+    warn "/usr/local/bin/k3s-uninstall.sh not found; k3s may already be uninstalled."
+  fi
+
+  if [[ -f "${KUBECONFIG_PATH}" ]]; then
+    log "Removing ${KUBECONFIG_PATH}..."
+    rm -f "${KUBECONFIG_PATH}"
+    ok "Removed kubeconfig."
+  fi
+
+  echo ""
+  ok "Full lab teardown complete."
+  warn "System packages (podman, bpftrace, helm, jq, git, curl) were kept. To remove podman and bpftrace:"
+  echo "  sudo apt-get remove -y podman bpftrace && sudo apt-get autoremove -y"
+}
+
 # --- Main ---------------------------------------------------------------------
+if [[ "$CLEANUP_ALL" == "true" ]]; then
+  cleanup_all
+  exit 0
+fi
+
+if [[ "$CLEANUP" == "true" ]]; then
+  cleanup_workloads
+  ok "Lab workloads cleaned up (k3s and Kata remain installed). Run ./bootstrap.sh --redeploy-only to redeploy."
+  exit 0
+fi
+
 if [[ "$REDEPLOY_ONLY" == "false" ]]; then
   check_kvm
   install_packages

@@ -19,6 +19,8 @@ Handy flags if you are iterating on the workload or already have k3s installed:
 ```bash
 ./bootstrap.sh --redeploy-only   # rebuild v3 and redeploy pods after code changes
 ./bootstrap.sh --skip-deploy     # install k3s, Kata, podman, and bpftrace only
+./bootstrap.sh --cleanup         # remove lab pods, services, and demo images (keep k3s and Kata)
+./bootstrap.sh --cleanup-all     # full teardown (workloads, Kata Containers, and k3s)
 ./bootstrap.sh --help
 ```
 
@@ -53,6 +55,51 @@ We deliberately use a hardened Red Hat Enterprise Linux 9.9 (UBI Micro) base ima
 |                     Host Ubuntu 24.04 Linux Kernel (6.8)                    |
 +-----------------------------------------------------------------------------+
 ```
+
+### Are Kata Containers microVMs?
+
+Yes, with one important technical distinction: Kata Containers itself is an OCI-compatible container runtime, not a hypervisor. When Kubernetes schedules a Pod with a Kata `RuntimeClass`, `containerd-shim-kata-v2` spins up a lightweight VM (microVM) using a pluggable Virtual Machine Monitor (VMM) on top of KVM, then talks to a small `kata-agent` process running inside the guest over `virtio-vsock` to start the containers.
+
+Kata supports several VMM backends depending on the use case:
+
+- Cloud Hypervisor (`kata-clh` and `kata-clh-runtime-rs`): a modern Rust VMM built specifically for cloud microVMs, which is what this lab runs.
+- Firecracker (`kata-fc`): AWS's minimalist microVM VMM designed for high density and fast cold starts.
+- Dragonball (`kata-dragonball`): a Rust VMM built directly into Kata's `runtime-rs` shim so the shim and VMM run in the same process.
+- QEMU (`kata-qemu`): a stripped-down lightweight QEMU VM. Slightly heavier than Cloud Hypervisor or Firecracker, but supports broader device and GPU passthrough as well as confidential computing (Intel TDX and AMD SEV-SNP).
+
+What makes these microVMs instead of traditional VMs is how much legacy baggage gets thrown away. There is no BIOS, no GRUB bootloader, and no emulated legacy hardware like VGA, sound, USB, or floppy controllers. The VMM boots a minimal monolithic guest Linux kernel directly with only paravirtualized `virtio` devices (`virtio-net`, `virtio-fs`, `virtio-blk`, `virtio-vsock`), reaching ready state in hundreds of milliseconds while still using standard OCI container images and normal `kubectl` manifests.
+
+One detail that often comes up in Kubernetes architecture reviews: the microVM boundary is per Pod, not per container. If a Kata Pod has a main container and a sidecar, both share that Pod's guest kernel and microVM, while staying hardware-isolated from the host node and every other Pod.
+
+### Technological differences: runc vs Kata Containers
+
+Both runtimes plug into Kubernetes through the exact same CRI (`containerd`) and OCI interfaces, so your Pod YAML barely changes (just adding `runtimeClassName`). Under the hood, though, the execution path and isolation stack are completely different:
+
+- `runc` execution path: `kubelet` -> `containerd` -> `containerd-shim-runc-v2` -> `runc` sets up Linux namespaces and cgroups, forks the container process directly on the host kernel, and exits. Once running, the container is just a regular Linux process scheduled by the host kernel.
+- Kata execution path: `kubelet` -> `containerd` -> `containerd-shim-kata-v2` -> VMM (`cloud-hypervisor`) boots a KVM guest kernel -> `kata-agent` (PID 1 inside the guest, reached over `virtio-vsock`) creates namespaces and cgroups inside the guest and starts the container process there.
+
+Because of that split, every major subsystem behaves differently:
+
+- Isolation primitives: `runc` relies purely on software constructs inside one shared kernel (namespaces for visibility, cgroups for resource limits, Linux capabilities, and seccomp/AppArmor/SELinux to filter syscalls). Kata adds hardware-enforced CPU and memory isolation via Intel VT-x or AMD-V and Extended Page Tables (EPT/NPT) through KVM, giving every Pod its own kernel memory space.
+- Syscall attack surface: In `runc`, an application binary (even a non-root distroless one with no shell) calls directly into the host kernel's ~350+ syscalls. A kernel bug in `io_uring`, `netfilter`, or a filesystem driver affects the whole node. In Kata, those syscalls terminate inside a disposable guest kernel; the host kernel only sees KVM `ioctl` calls and narrow virtio device queues from the VMM.
+- Networking stack: `runc` attaches a `veth` pair into the Pod's network namespace, so packets are processed by the shared host kernel TCP/IP and netfilter stack. Kata exposes a virtual PCI `virtio-net` NIC into the microVM, so the Pod runs its own isolated TCP/IP stack inside the guest kernel before frames cross a TAP device onto the host CNI network.
+- Storage path: `runc` mounts the container rootfs (`overlayfs`) and volumes directly on the host kernel. Kata mounts the container filesystem and shared volumes (like Kubernetes `emptyDir`) into the guest over `virtio-fs` (served by `virtiofsd` on the host) or as a virtual block device (`virtio-blk`).
+- Density and observability trade-off: `runc` has almost zero memory overhead (~2 MB) and sub-50 ms startup, and host eBPF agents like Cilium Tetragon or Falco can inspect every single container syscall natively. Kata trades extra RAM (~130 to 180 MB per Pod) and slightly slower startup (hundreds of milliseconds) for hardware isolation, and host eBPF agents become blind to syscalls happening inside the guest kernel.
+
+### Container vs microVM architecture at a glance
+
+| Layer | Standard Container (`runc`) | MicroVM Container (Kata + Cloud Hypervisor) |
+| --- | --- | --- |
+| Isolation mechanism | Linux namespaces, cgroups, capabilities, seccomp | Hardware virtualization (VT-x / AMD-V, KVM, EPT/NPT) |
+| Runtime chain | `containerd` -> `shim-runc-v2` -> `runc` -> host process | `containerd` -> `shim-kata-v2` -> `cloud-hypervisor` -> guest kernel -> `kata-agent` |
+| Kernel | Single shared host Linux kernel | Dedicated guest Linux kernel per Pod |
+| Syscall execution | Direct against host kernel | Handled by guest kernel; host only sees KVM `ioctl` and virtio I/O |
+| Memory boundary | Virtual address space in shared kernel | Hardware-isolated guest physical memory (EPT/NPT) |
+| Network stack | `veth` pair using shared host TCP/IP stack | Virtual PCI `virtio-net` using dedicated guest TCP/IP stack |
+| Filesystem and volumes | Host `overlayfs` and bind mounts | `virtio-fs` (`virtiofsd`) or `virtio-blk` |
+| Typical startup time | Tens of milliseconds | Hundreds of milliseconds |
+| Per-pod memory overhead | ~2 MB | ~130 to 180 MB (VMM, guest kernel, agent) |
+| Host eBPF visibility | Full application syscall visibility | Sees VMM, `virtiofsd`, and host CNI packets only |
 
 ## Prerequisites and VM setup
 
@@ -295,6 +342,20 @@ On this setup, `runc` (`/demo-app`) sits around 2 MB RSS while `cloud-hypervisor
 | Best use cases | Trusted internal microservices | CI runners, trusted multi-tenant apps | Untrusted code, AI sandboxes, hostile multi-tenancy |
 
 ## Cleanup
+
+Remove only the demo pods, services, privileged test pods, and local demo images (keeping `k3s` and Kata ready for another run):
+
+```bash
+./bootstrap.sh --cleanup
+```
+
+Or tear down everything installed by the script (including Kata Containers and `k3s`):
+
+```bash
+./bootstrap.sh --cleanup-all
+```
+
+Manual Kubernetes resource cleanup:
 
 ```bash
 kubectl delete -f ~/isolation_lab/isolation.yaml --ignore-not-found
